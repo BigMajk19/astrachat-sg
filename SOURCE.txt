@@ -1,0 +1,9 @@
+libastrachat_sg.so - the Signal helper of AstraChat on Android
+
+This program is free software under the GNU Affero General Public License v3.0 (LICENSE).
+It is built from signalmeow of mautrix-signal (AGPL-3.0) and libsignal (AGPL-3.0).
+
+Complete source code: https://github.com/BigMajk19/astrachat-sg
+The source of the exact version installed is the tag of the same AstraChat version in that repository.
+
+AstraChat itself is a separate program; it starts this helper and exchanges text messages with it over a pipe.
