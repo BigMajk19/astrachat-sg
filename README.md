@@ -9,6 +9,8 @@ signal-cli instead; the connector is the same.
   (AGPL-3.0). AstraChat is a separate, closed program that only starts this one (ADR 0006 in the AstraChat repository).
 - The account's keys and the Signal store are kept in SQLite in AstraChat's private app folder on the phone.
 - Signing out removes this linked device from the account (the phone's "Linked devices" list) and deletes its data.
+- Files (photos, films, voice messages, documents) are sent and received up to 100 MB, in parts over the pipe; they are
+  decrypted in memory and never written to disk by the helper.
 - The helper writes only content-free warnings to stderr and nothing to log files: message content never leaves the
   pipe.
 

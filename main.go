@@ -11,6 +11,16 @@
 // Methods: listAccounts, startLink, finishLink, send, sendReaction, sendReceipt, listContacts, listGroups, unregister.
 // Envelopes follow signal-cli's shape for what AstraChat reads: dataMessage, syncMessage.sentMessage, receiptMessage.
 //
+// Files (up to 100 MiB) differ from signal-cli's: an attachment of a message carries a "ref" (media.go) and is fetched
+// only when asked for, nothing is written to the disk:
+//
+//	downloadAttachment {"ref":"...","offset":0,"stream":true}  -> {"data":"<base64>","size":<the whole>}
+//	  in parts of 4 MiB; with "stream" a part is answered while the rest is still being fetched (stream.go).
+//	  Errors: GONE, TOO_LARGE, DOWNLOAD_FAILED, NO_NETWORK, BAD_REQUEST.
+//	uploadAttachment {"upload":"<32 hex>","size":...,"offset":...,"data":"<base64>"}  -> {}, and {"ref":"..."} for the
+//	  last part, once Signal has the file. Then "send" with
+//	  "attachments":[{"ref","contentType","filename","voiceNote","gif","width","height","poster"}], "message" may be empty.
+//
 // Usage: libastrachat_sg.so <data directory> [device name] [--dns a,b,c]
 //
 // The helper writes nothing to stderr beyond warnings without content and nothing to any log file: message content
@@ -20,9 +30,11 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,10 +53,14 @@ import (
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/store"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/types"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/web"
 	"google.golang.org/protobuf/proto"
 )
 
-const maxLine = 1 << 20
+const (
+	maxLine = downloadPart/3*4 + 2<<20 // a part of a file in base64, and what comes with it
+	fileFor = 8 * time.Minute          // a large file on a slow network
+)
 
 type request struct {
 	ID     json.RawMessage `json:"id"`
@@ -167,7 +183,11 @@ func (h *helper) handle(req request) {
 			return
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	limit := 2 * time.Minute
+	if req.Method == "downloadAttachment" || req.Method == "uploadAttachment" {
+		limit = fileFor
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	var result any
 	var err error
@@ -180,6 +200,10 @@ func (h *helper) handle(req request) {
 		result, err = h.finishLink()
 	case "send":
 		result, err = h.send(ctx, p)
+	case "downloadAttachment":
+		result, err = h.downloadAttachment(ctx, p)
+	case "uploadAttachment":
+		result, err = h.uploadAttachment(ctx, p)
 	case "sendReaction":
 		result, err = h.sendReaction(ctx, p)
 	case "sendReceipt":
@@ -209,6 +233,13 @@ type params struct {
 	TargetTimestamp json.RawMessage `json:"targetTimestamp"`
 	Remove          bool            `json:"remove"`
 	Type            string          `json:"type"`
+	Attachments     []outgoing      `json:"attachments"`
+	Ref             string          `json:"ref"`
+	Offset          int64           `json:"offset"`
+	Stream          bool            `json:"stream"`
+	Upload          string          `json:"upload"`
+	Size            int64           `json:"size"`
+	Data            string          `json:"data"`
 }
 
 // ---- account and linking ----
@@ -464,10 +495,18 @@ func (h *helper) send(ctx context.Context, p params) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p.Message == "" {
+	if p.Message == "" && len(p.Attachments) == 0 {
 		return nil, fail("empty message")
 	}
-	dm := &signalpb.DataMessage{Body: proto.String(p.Message), Timestamp: proto.Uint64(now())}
+	dm := &signalpb.DataMessage{Timestamp: proto.Uint64(now())}
+	if p.Message != "" {
+		dm.Body = proto.String(p.Message)
+	}
+	files, ok := pointers(p.Attachments, dm.GetTimestamp())
+	if !ok {
+		return nil, fail("BAD_REQUEST")
+	}
+	dm.Attachments = files
 	if p.QuoteTimestamp > 0 {
 		if author, ok := aci(cli, p.QuoteAuthor); ok {
 			dm.Quote = &signalpb.DataMessage_Quote{
@@ -479,6 +518,93 @@ func (h *helper) send(ctx context.Context, p params) (any, error) {
 		}
 	}
 	return h.deliver(ctx, cli, p, dm)
+}
+
+// downloadAttachment: a part of a file of a message, from p.Offset (parts.go, stream.go).
+func (h *helper) downloadAttachment(ctx context.Context, p params) (any, error) {
+	if _, err := h.ready(); err != nil {
+		return nil, err
+	}
+	a := pointerOf(p.Ref)
+	if a == nil {
+		return nil, fail("BAD_REQUEST")
+	}
+	if a.GetSize() > maxDownload {
+		return nil, fail("TOO_LARGE")
+	}
+	if data := received.kept(p.Ref); data != nil {
+		return part(p, data)
+	}
+	if p.Stream {
+		answer, code := streaming.answer(ctx, p.Ref, int64(a.GetSize()), p.Offset, func(ctx context.Context, g *growing) string {
+			path := "/attachments/" + a.GetCdnKey()
+			if a.GetCdnId() != 0 {
+				path = fmt.Sprintf("/attachments/%d", a.GetCdnId())
+			}
+			resp, err := web.GetAttachment(ctx, path, a.GetCdnNumber())
+			if err != nil {
+				return "NO_NETWORK"
+			}
+			defer resp.Body.Close()
+			switch {
+			case resp.StatusCode == http.StatusNotFound, resp.StatusCode == http.StatusForbidden && a.GetCdnNumber() <= 1:
+				return "GONE"
+			case resp.StatusCode != http.StatusOK:
+				return "DOWNLOAD_FAILED"
+			}
+			return watchAttachment(g, a, resp.Body)
+		})
+		if code != "" {
+			return nil, fail("%s", code)
+		}
+		return answer, nil
+	}
+	data, err := signalmeow.DownloadAttachmentWithPointer(ctx, a, nil, nil)
+	switch {
+	case errors.Is(err, signalmeow.ErrAttachmentNotFound):
+		return nil, fail("GONE") // Signal keeps files for a while; the phone that got it still has it
+	case err != nil:
+		return nil, fail("DOWNLOAD_FAILED")
+	case len(data) == 0 || len(data) > maxDownload:
+		return nil, fail("TOO_LARGE")
+	}
+	return part(p, data)
+}
+
+func part(p params, data []byte) (any, error) {
+	answer, ok := received.answer(p.Ref, data, p.Offset)
+	if !ok {
+		return nil, fail("BAD_REQUEST")
+	}
+	return answer, nil
+}
+
+// uploadAttachment takes a file to send in parts; with the last one the whole goes to Signal, encrypted.
+func (h *helper) uploadAttachment(ctx context.Context, p params) (any, error) {
+	cli, err := h.ready()
+	if err != nil {
+		return nil, err
+	}
+	data, err := base64.StdEncoding.DecodeString(p.Data)
+	if err != nil || !sending.add(p.Upload, p.Size, p.Offset, data) {
+		return nil, fail("BAD_REQUEST")
+	}
+	if p.Offset+int64(len(data)) < p.Size {
+		return map[string]any{}, nil
+	}
+	whole := sending.take(p.Upload)
+	if whole == nil {
+		return nil, fail("BAD_REQUEST")
+	}
+	a, err := cli.UploadAttachment(ctx, whole)
+	if err != nil {
+		return nil, fail("UPLOAD_FAILED")
+	}
+	ref := refOf(a)
+	if ref == "" {
+		return nil, fail("UPLOAD_FAILED")
+	}
+	return map[string]any{"ref": ref}, nil
 }
 
 func (h *helper) sendReaction(ctx context.Context, p params) (any, error) {
@@ -639,11 +765,14 @@ func (h *helper) dataEnvelope(cli *signalmeow.Client, info events.MessageInfo, d
 		data["message"] = dm.GetBody()
 	}
 	if len(dm.Attachments) > 0 {
-		list := make([]map[string]string, 0, len(dm.Attachments))
+		list := make([]map[string]any, 0, len(dm.Attachments))
 		for _, a := range dm.Attachments {
-			list = append(list, map[string]string{"contentType": a.GetContentType()})
+			list = append(list, attachmentJSON(a))
 		}
 		data["attachments"] = list
+		if dm.GetIsViewOnce() {
+			data["viewOnce"] = true
+		}
 	}
 	if dm.Sticker != nil {
 		data["sticker"] = map[string]any{"stickerId": dm.Sticker.GetStickerId()}
